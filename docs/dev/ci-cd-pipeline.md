@@ -74,7 +74,7 @@ docker run --rm -v $(pwd):/workspace ghcr.io/open-gsd/gsd-pi:latest --version
 
 **CI optimization (v2.38):** GitHub Actions minutes were reduced ~60-70% (~10k → ~3-4k/month) through workflow consolidation and caching improvements.
 
-**CI refactor (2026-05):** Single `fast-gates` job, build-once artifact fan-out, parallel test jobs, PR coverage moved to main push only. Local parity: `npm run verify:fast`, `verify:pr`, `verify:full`.
+**CI refactor (2026-05):** Single `fast-gates` job, build-once artifact fan-out, parallel test jobs, PR coverage moved to main push only. Local parity: `verify:fast`, `verify:pr` (fast loop), **`verify:merge`** (PR blocking). See [Test confidence stack](./test-confidence-stack.md).
 
 **Pipeline optimization (v2.41):**
 - **Shallow clones** — downstream jobs use shallow checkout + shared build artifacts
@@ -84,15 +84,20 @@ docker run --rm -v $(pwd):/workspace ghcr.io/open-gsd/gsd-pi:latest --version
 
 ### CI job tiers
 
-| Tier | Job(s) | When |
-|------|--------|------|
-| Fast gates | `fast-gates` | Every PR/push (secrets, docs injection, skill refs, PR policy) |
-| Build | `build` | `heavy-code-changed=true` — compile once, upload `ci-build-artifacts` |
-| Tests (parallel) | `test-unit`, `test-packages`, `integration-tests`, `e2e` | After `build`; restore artifacts, no `build:core` repeat |
-| Coverage | `test-coverage` | Push to `main`/`dev`/`test` only (not PRs); or `workflow_dispatch` with `run_coverage` |
-| Platform | `docker-e2e`, `windows-portability` | Path-gated; use artifacts instead of rebuilding |
+See [Test confidence stack](./test-confidence-stack.md) for the code-area → runner → local command map.
 
-**Branch protection:** Update required checks from legacy `lint` / `docs-check` to `fast-gates`, `build`, `test-unit`, `test-packages`, and other jobs you want blocking.
+| Tier | Job(s) | When | Blocks merge? |
+|------|--------|------|---------------|
+| Fast gates | `fast-gates` | Every PR/push (secrets, docs injection, skill refs, PR policy, tier-map drift) | Yes |
+| Build | `build` | `heavy-code-changed=true` — compile once, upload `ci-build-artifacts` | Yes |
+| Tests (parallel) | `test-unit`, `test-packages`, `integration-tests`, `e2e` | After `build`; restore artifacts, no `build:core` repeat | Yes |
+| Coverage | `test-coverage` | Push to `main`/`dev`/`test` only (not PRs); or `workflow_dispatch` with `run_coverage` | Yes on main pipeline |
+| Platform | `docker-e2e`, `windows-portability` | Path-gated; use artifacts instead of rebuilding | Yes when triggered |
+| Platform (warn) | Windows e2e smoke step inside `windows-portability` | `windows-e2e-changed=true` | **No** (`continue-on-error: true`) |
+
+**Local before review:** `npm run verify:merge` — sequential parity with PR blocking jobs above (except path-gated platform jobs).
+
+**Branch protection:** Required checks should include `fast-gates`, `build`, `test-unit`, `test-packages`, `integration-tests`, and `e2e` when you want full merge confidence.
 
 ### Build-Relevant Change Detection
 
@@ -131,9 +136,9 @@ The pipeline only triggers after `ci.yml` passes. Key gating tests include:
 ### Approving a Prod Release
 
 1. A version reaches the Test stage automatically
-2. In GitHub Actions, run **NPM Publish** with `channel=latest`; the `prod-release` job will show "Waiting for review"
+2. In GitHub Actions, run **NPM Publish** with `channel=latest`; the workflow plans the release, builds all five native binaries, then the `prod-release` job will show "Waiting for review"
 3. Click **Review deployments** → select `prod` → **Approve**
-4. The version is promoted to `@latest` and a GitHub Release is created
+4. The workflow publishes the matching `@opengsd/engine-*` packages, verifies they are visible on npm, publishes `@opengsd/gsd-pi@latest`, pushes the release commit/tag, and creates a GitHub Release
 
 To enable live LLM tests during Prod promotion:
 - Set the `RUN_LIVE_TESTS` environment variable to `true` on the `prod` environment
@@ -162,7 +167,7 @@ For `@dev` or `@next` rollbacks, the next successful merge will overwrite the ta
 | Environment: `dev` | No protection rules |
 | Environment: `test` | No protection rules |
 | Environment: `prod` | Required reviewers: maintainers |
-| Secret: `NPM_TOKEN` | Not required for trusted publishing; set for token-fallback bootstrap (`build-native.yml` → `publish_auth=token`) |
+| Secret: `NPM_TOKEN` | Not required for trusted publishing; set for token-fallback bootstrap/manual native publishes (`publish_auth=token`) |
 | Secret: `ANTHROPIC_API_KEY` | Prod environment only |
 | Secret: `OPENAI_API_KEY` | Prod environment only |
 | Variable: `RUN_LIVE_TESTS` | `false` (set to `true` to enable live LLM tests) |
@@ -195,15 +200,15 @@ Configure **every** package on [npm package settings](https://www.npmjs.com/sett
 | npm package | Trusted Publisher workflow |
 |-------------|---------------------------|
 | `@opengsd/gsd-pi` | `npm-publish.yml` |
-| `@opengsd/engine-darwin-arm64` | `build-native.yml` |
-| `@opengsd/engine-darwin-x64` | `build-native.yml` |
-| `@opengsd/engine-linux-x64-gnu` | `build-native.yml` |
-| `@opengsd/engine-linux-arm64-gnu` | `build-native.yml` |
-| `@opengsd/engine-win32-x64-msvc` | `build-native.yml` |
+| `@opengsd/engine-darwin-arm64` | `npm-publish.yml` |
+| `@opengsd/engine-darwin-x64` | `npm-publish.yml` |
+| `@opengsd/engine-linux-x64-gnu` | `npm-publish.yml` |
+| `@opengsd/engine-linux-arm64-gnu` | `npm-publish.yml` |
+| `@opengsd/engine-win32-x64-msvc` | `npm-publish.yml` |
 
 For all packages: repository **`open-gsd/gsd-pi`**, environment **(none)**.
 
-After trusted publishing is configured, use `publish_auth=trusted` (default) for routine native publishes.
+After trusted publishing is configured, use **NPM Publish** with `channel=latest` and `publish_auth=trusted` (default) for routine production publishes. The standalone **Build Native Binaries** workflow remains useful for manual binary builds and token-based bootstrap publishes, but trusted production native package publishing belongs to `npm-publish.yml` so the prod workflow can publish a single coherent version end to end.
 
 ### Docker Images
 

@@ -87,7 +87,11 @@ export class AutoOrchestrator implements AutoOrchestrationModule {
           rationale: "pre-dispatch health gate blocked dispatch",
           findings: gate.reason,
         });
-        const blocked: AutoAdvanceResult = { kind: "blocked", reason: gate.reason, action: "pause" };
+        const blocked: AutoAdvanceResult = {
+          kind: "blocked",
+          reason: gate.reason,
+          action: gate.action ?? "pause",
+        };
         await this.deps.runtime.journalTransition({ name: "advance-blocked", reason: blocked.reason });
         await this.deps.health.postAdvanceRecord(blocked);
         return blocked;
@@ -392,9 +396,11 @@ export class AutoOrchestrator implements AutoOrchestrationModule {
     const activeUnitKey = this.status.activeUnit
       ? `${this.status.activeUnit.unitType}:${this.status.activeUnit.unitId}`
       : null;
-    if (activeUnitKey !== unitKey) return;
+    if (activeUnitKey !== unitKey && this.lastFinalizedUnitKey !== unitKey) return;
 
-    this.status.activeUnit = undefined;
+    if (activeUnitKey === unitKey) {
+      this.status.activeUnit = undefined;
+    }
     this.lastAdvanceKey = null;
     this.lastFinalizedUnitKey = null;
     this.bumpTransition();

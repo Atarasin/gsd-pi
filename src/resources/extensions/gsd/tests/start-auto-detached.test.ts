@@ -15,6 +15,13 @@ function readGsdFile(relativePath: string): string {
   return readFileSync(resolve(gsdDir, relativePath), "utf-8");
 }
 
+function firstIndexOfAny(source: string, needles: string[]): number {
+  const indexes = needles
+    .map((needle) => source.indexOf(needle))
+    .filter((index) => index > -1);
+  return indexes.length > 0 ? Math.min(...indexes) : -1;
+}
+
 test("command entrypoints use startAutoDetached instead of awaiting startAuto (#3733)", () => {
   const autoHandlerSrc = readGsdFile("commands/handlers/auto.ts");
   const workflowHandlerSrc = readGsdFile("commands/handlers/workflow.ts");
@@ -145,7 +152,11 @@ test("fresh start registers the auto worker before bootstrap enters worktree flo
   const resumeEnterMilestoneIdx = resumeBody.indexOf("buildLifecycle().enterMilestone");
   const dbOpenIdx = bootstrapBody.indexOf("await openProjectDbIfPresent(base);");
   const bootstrapRegisterIdx = bootstrapBody.indexOf("registerAutoWorkerForSession(base);");
-  const enterMilestoneIdx = bootstrapBody.indexOf("buildLifecycle().enterMilestone");
+  const enterMilestoneIdx = firstIndexOfAny(bootstrapBody, [
+    "buildLifecycle().enterMilestone",
+    "lifecycle.enterMilestone",
+    "lifecycle.adoptStrandedMilestone",
+  ]);
 
   assert.ok(startAutoIdx > -1, "startAuto should exist");
   assert.ok(preBootstrapRegisterIdx > -1, "startAuto should register worker before bootstrap");
@@ -158,7 +169,7 @@ test("fresh start registers the auto worker before bootstrap enters worktree flo
   assert.ok(bootstrapIdx > -1, "bootstrapAutoSession should exist");
   assert.ok(dbOpenIdx > -1, "bootstrap should open the project DB");
   assert.ok(bootstrapRegisterIdx > -1, "bootstrap should register worker after DB open");
-  assert.ok(enterMilestoneIdx > -1, "bootstrap should enter milestones through lifecycle");
+  assert.ok(enterMilestoneIdx > -1, "bootstrap should enter or adopt milestones through lifecycle");
   assert.ok(
     preBootstrapRegisterIdx < bootstrapCallIdx,
     "worker registration must happen before bootstrap so enterMilestone can claim milestone leases on first entry",
@@ -330,5 +341,30 @@ test("prepareForUnit skips worktree safety when isolation is not worktree (#6154
   assert.ok(
     prepareForUnitBody.includes('if (getIsolationMode(runtimeBasePath) !== "worktree")'),
     "prepareForUnit should bypass worktree safety validation outside worktree isolation mode",
+  );
+});
+
+test("discuss-to-auto handoff defaults to step mode unless explicitly disabled", () => {
+  const guidedFlowSrc = readGsdFile("guided-flow.ts");
+  const workflowSrc = readGsdFile("commands/handlers/workflow.ts");
+
+  assert.ok(
+    !guidedFlowSrc.includes("step: false"),
+    "guided-flow must not hardcode step: false on pending auto-start entries",
+  );
+  assert.match(
+    guidedFlowSrc,
+    /scheduleAutoStartAfterIdle\(ctx, pi, basePath, false, \{ step: step \?\? true \}\)/,
+    "checkAutoStartAfterDiscuss should default missing step flags to step mode",
+  );
+  assert.match(
+    guidedFlowSrc,
+    /const stepMode = options\?\.step \?\? true;/,
+    "showSmartEntry should default to step mode",
+  );
+  assert.match(
+    workflowSrc,
+    /await showSmartEntry\(ctx, pi, basePath, \{ step: true \}\);/,
+    "new-milestone/new-project entrypoints should preserve step mode",
   );
 });

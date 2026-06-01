@@ -7,18 +7,20 @@ import { pathToFileURL } from "node:url";
 
 import type { ExtensionAPI, ExtensionContext } from "@gsd/pi-coding-agent";
 import { isToolCallEventType } from "@gsd/pi-coding-agent";
+import { ALWAYS_PRESERVED_SHIM_TOOL_NAMES } from "@gsd/pi-ai";
 
 import type { GSDEcosystemBeforeAgentStartHandler } from "../ecosystem/gsd-extension-api.js";
 import { updateSnapshot } from "../ecosystem/gsd-extension-api.js";
 
 import { buildMilestoneFileName, resolveMilestonePath, resolveSliceFile, resolveSlicePath } from "../paths.js";
-import { canonicalToolName, clearDiscussionFlowState, isDepthConfirmationAnswer, isQueuePhaseActive, markApprovalGateVerified, markDepthVerified, resetWriteGateState, shouldBlockContextWrite, shouldBlockPlanningUnit, shouldBlockQueueExecution, shouldBlockWorktreeWrite, isGateQuestionId, setPendingGate, clearPendingGate, getPendingGate, shouldBlockPendingGate, shouldBlockPendingGateBash, extractDepthVerificationMilestoneId } from "./write-gate.js";
+import { canonicalToolName, clearDiscussionFlowState, isDepthConfirmationAnswer, isMilestoneDepthVerified, isQueuePhaseActive, markApprovalGateVerified, markDepthVerified, resetWriteGateState, shouldBlockContextWrite, shouldBlockPlanningUnit, shouldBlockQueueExecution, shouldBlockWorktreeWrite, isGateQuestionId, setPendingGate, clearPendingGate, getPendingGate, shouldBlockPendingGate, shouldBlockPendingGateBash, extractDepthVerificationMilestoneId } from "./write-gate.js";
 import { resolveManifest } from "../unit-context-manifest.js";
 import { isBlockedStateFile, isBashWriteToStateFile, BLOCKED_WRITE_ERROR } from "../write-intercept.js";
 import { loadFile, saveFile, formatContinue } from "../files.js";
 import { clearToolInvocationError, getAutoRuntimeSnapshot, isAutoActive, isAutoPaused, markToolEnd, markToolStart, recordToolInvocationError } from "../auto-runtime-state.js";
 
 import { checkToolCallLoop, resetToolCallLoopGuard } from "./tool-call-loop-guard.js";
+import { maybePauseAutoForApprovalGate, resetPendingGatePauseGuard } from "./pending-gate-pause.js";
 import { saveActivityLog } from "../activity-log.js";
 import { recordToolCall as safetyRecordToolCall, recordToolResult as safetyRecordToolResult, saveEvidenceToDisk } from "../safety/evidence-collector.js";
 import { parseUnitId } from "../unit-id.js";
@@ -31,6 +33,7 @@ import { resolveWorktreeProjectRoot } from "../worktree-root.js";
 import { extractSubagentAgentClasses } from "./subagent-input.js";
 import { approvalGateIdForUnit, isExplicitApprovalResponse, shouldPauseForUserApprovalQuestion } from "../user-input-boundary.js";
 import { resolveSkillManifest } from "../skill-manifest.js";
+import { applyUnitSkillVisibility, unitHasSkillManifest } from "../skill-scope.js";
 import { getGuidedUnitContext } from "../guided-unit-context.js";
 import { registerPlanMilestoneSchemaRecovery } from "./plan-milestone-schema-recovery.js";
 
@@ -128,12 +131,68 @@ export const MINIMAL_AUTO_BASE_TOOL_NAMES = [
   "bash",
   "bg_shell",
   "edit",
+  "find",
   "glob",
   "grep",
+  "fetch_page",
+  "search-the-web",
   "ls",
   "read",
+  "subagent",
   "write",
+  "ToolSearch",
 ] as const;
+
+function withPreservedShimTools(toolNames: readonly string[]): string[] {
+  return [...new Set([...toolNames, ...ALWAYS_PRESERVED_SHIM_TOOL_NAMES])];
+}
+
+/**
+ * Backwards-compatibility workflow tool aliases (each forwards to a canonical
+ * twin). Mirrors WORKFLOW_TOOL_CONTRACTS[].aliases in @opengsd/contracts. These
+ * stay registered/callable but are dropped from the model-advertised tool set
+ * (~5.6K tokens/turn of duplicate schemas) — the canonical name is always
+ * advertised, and prompts/scoped tool sets already use canonical names.
+ */
+const WORKFLOW_ALIAS_TOOL_NAMES = new Set<string>([
+  "gsd_save_decision",
+  "gsd_update_requirement",
+  "gsd_save_requirement",
+  "gsd_generate_milestone_id",
+  "gsd_task_plan",
+  "gsd_slice_replan",
+  "gsd_complete_slice",
+  "gsd_milestone_complete",
+  "gsd_milestone_validate",
+  "gsd_roadmap_reassess",
+  "gsd_complete_task",
+  "gsd_reopen_task",
+  "gsd_reopen_slice",
+  "gsd_reopen_milestone",
+]);
+
+/** True when a (possibly mcp-scoped) tool name is a workflow alias. */
+function isWorkflowAliasTool(toolName: string): boolean {
+  return WORKFLOW_ALIAS_TOOL_NAMES.has(canonicalToolName(toolName));
+}
+
+/** True for the ~58 Playwright browser tools (browser_navigate, browser_click, …). */
+function isBrowserTool(toolName: string): boolean {
+  return canonicalToolName(toolName).startsWith("browser_");
+}
+
+/**
+ * True when any message in the request is driven by a GSD workflow command
+ * (customType starting "gsd-"). Plain interactive chat has none, and is scoped
+ * to the minimal GSD tool surface by default.
+ */
+export function requestHasGsdCustomType(
+  requestCustomMessages: readonly { customType?: string }[] | undefined,
+): boolean {
+  return (requestCustomMessages ?? []).some(
+    (message) => typeof message.customType === "string" && message.customType.startsWith("gsd-"),
+  );
+}
 
 const RUN_UAT_BROWSER_TOOL_NAMES = [
   "browser_navigate",
@@ -167,6 +226,7 @@ const AUTO_UNIT_SCOPED_TOOLS: Record<string, readonly string[]> = {
     "gsd_plan_milestone",
     "gsd_milestone_generate_id",
   ],
+  "discuss-slice": ["gsd_summary_save", "gsd_decision_save"],
   "validate-milestone": ["gsd_validate_milestone", "gsd_reassess_roadmap", "subagent"],
   "complete-milestone": ["gsd_complete_milestone", "subagent"],
   "research-slice": ["gsd_summary_save", "gsd_decision_save"],
@@ -202,7 +262,7 @@ function isGsdManagedTool(name: string): boolean {
  *
  * MCP-scoped names follow `mcp__<namespace>__<toolname>`.
  * Example: if `requestedToolNames` contains `gsd_exec` and `activeToolNames` contains
- * `mcp__gsd-workflow__gsd_exec`, the MCP-scoped active name is included in the result.
+ * `mcp__custom-workflow__gsd_exec`, the MCP-scoped active name is included in the result.
  *
  * Returns deduplicated active tool names that satisfy the requested base names.
  */
@@ -232,30 +292,50 @@ function resolveScopedToolNames(
 export function buildMinimalGsdToolSet(activeToolNames: readonly string[]): string[] {
   const preserved = activeToolNames.filter((name) => !isGsdManagedTool(name));
   const minimal = resolveScopedToolNames(activeToolNames, MINIMAL_GSD_TOOL_NAMES);
-  return [...new Set([...preserved, ...minimal])];
+  return withPreservedShimTools([...new Set([...preserved, ...minimal])]);
 }
 
 export function buildMinimalAutoGsdToolSet(
   activeToolNames: readonly string[],
   unitType: string | undefined,
+  registeredToolNames: readonly string[] = activeToolNames,
 ): string[] {
   const unitTools = unitType ? AUTO_UNIT_SCOPED_TOOLS[unitType] ?? [] : [];
   const autoBaseTools = new Set<string>(MINIMAL_AUTO_BASE_TOOL_NAMES);
-  const preserved = activeToolNames.filter((name) => autoBaseTools.has(name));
-  const scoped = resolveScopedToolNames(activeToolNames, [...MINIMAL_GSD_TOOL_NAMES, ...unitTools]);
-  return [...new Set([...preserved, ...scoped])];
+  const availableBaseTools = registeredToolNames.filter((name) => autoBaseTools.has(name));
+  const preserved = [...new Set([
+    ...activeToolNames.filter((name) => autoBaseTools.has(name)),
+    ...availableBaseTools,
+  ])];
+  const scoped = resolveScopedToolNames(
+    [...activeToolNames, ...registeredToolNames],
+    [...MINIMAL_GSD_TOOL_NAMES, ...unitTools],
+  );
+  return withPreservedShimTools([...new Set([...preserved, ...scoped])]);
 }
 
-export function buildMinimalGsdWorkflowToolSet(activeToolNames: readonly string[]): string[] {
+export function buildMinimalGsdWorkflowToolSet(
+  activeToolNames: readonly string[],
+  registeredToolNames: readonly string[] = activeToolNames,
+): string[] {
   const autoBaseTools = new Set<string>(MINIMAL_AUTO_BASE_TOOL_NAMES);
-  const preserved = activeToolNames.filter((name) => autoBaseTools.has(name));
-  const scoped = resolveScopedToolNames(activeToolNames, WORKFLOW_GSD_TOOL_NAMES);
-  return [...new Set([...preserved, ...scoped])];
+  const availableBaseTools = registeredToolNames.filter((name) => autoBaseTools.has(name));
+  const preserved = [...new Set([
+    ...activeToolNames.filter((name) => autoBaseTools.has(name)),
+    ...availableBaseTools,
+  ])];
+  const scoped = resolveScopedToolNames(
+    [...activeToolNames, ...registeredToolNames],
+    WORKFLOW_GSD_TOOL_NAMES,
+  );
+  return withPreservedShimTools([...new Set([...preserved, ...scoped])]);
 }
 
 export function buildRequestScopedGsdToolSet(
   activeToolNames: readonly string[],
   requestCustomMessages: readonly { customType?: string }[] | undefined,
+  registeredToolNames: readonly string[] = activeToolNames,
+  guidedUnitType?: string,
 ): string[] | undefined {
   for (let index = (requestCustomMessages?.length ?? 0) - 1; index >= 0; index--) {
     const currentCustomType = requestCustomMessages?.[index]?.customType;
@@ -265,7 +345,10 @@ export function buildRequestScopedGsdToolSet(
       currentCustomType === "gsd-doctor-heal" ||
       currentCustomType === "gsd-triage"
     ) {
-      return buildMinimalGsdWorkflowToolSet(activeToolNames);
+      if (guidedUnitType) {
+        return buildMinimalAutoGsdToolSet(activeToolNames, guidedUnitType, registeredToolNames);
+      }
+      return buildMinimalGsdWorkflowToolSet(activeToolNames, registeredToolNames);
     }
   }
   return undefined;
@@ -279,19 +362,43 @@ function isGeneralGsdToolScopingRequested(): boolean {
   return process.env.PI_GSD_MINIMAL_TOOLS === "1";
 }
 
+/**
+ * Whether the ~58-tool Playwright browser surface (~7K tokens) should be
+ * advertised in interactive sessions. Off by default — browser tools stay
+ * registered/callable (so auto run-uat, which scopes them in explicitly, is
+ * unaffected) but are dropped from the model-facing surface until opted in.
+ */
+function isBrowserToolSurfaceRequested(): boolean {
+  return process.env.PI_GSD_BROWSER_TOOLS === "1";
+}
+
 export interface ScopedGsdWorkflowState {
   tools: string[] | null;
   visibleSkills: string[] | undefined;
   restoreVisibleSkills: boolean;
 }
 
-type GsdWorkflowScopeApi = Pick<ExtensionAPI, "getActiveTools" | "setActiveTools"> & Partial<Pick<ExtensionAPI, "getVisibleSkills" | "setVisibleSkills">>;
+type GsdWorkflowScopeApi = Pick<ExtensionAPI, "getActiveTools" | "setActiveTools"> & Partial<Pick<ExtensionAPI, "getAllTools" | "getVisibleSkills" | "setVisibleSkills">>;
+
+function resolveRegisteredToolNames(
+  pi: Pick<ExtensionAPI, "getActiveTools"> & Partial<Pick<ExtensionAPI, "getAllTools">>,
+  fallback: readonly string[],
+): string[] {
+  if (typeof pi.getAllTools === "function") {
+    return pi.getAllTools().map((tool) => tool.name);
+  }
+  return [...fallback];
+}
 
 function applyMinimalGsdToolSurface(pi: ExtensionAPI): void {
   if (isFullGsdToolSurfaceRequested()) return;
   const dash = getAutoRuntimeSnapshot();
   if (dash.active && dash.currentUnit) {
-    pi.setActiveTools(buildMinimalAutoGsdToolSet(pi.getActiveTools(), dash.currentUnit.type));
+    pi.setActiveTools(buildMinimalAutoGsdToolSet(
+      pi.getActiveTools(),
+      dash.currentUnit.type,
+      resolveRegisteredToolNames(pi, pi.getActiveTools()),
+    ));
     return;
   }
   if (!isGeneralGsdToolScopingRequested()) return;
@@ -304,12 +411,12 @@ export function scopeGsdWorkflowToolsForDispatch(
 ): ScopedGsdWorkflowState | null {
   if (isFullGsdToolSurfaceRequested()) return null;
   const current = pi.getActiveTools();
+  const registeredToolNames = resolveRegisteredToolNames(pi, current);
   const scoped = unitType
-    ? buildMinimalAutoGsdToolSet(current, unitType)
-    : buildMinimalGsdWorkflowToolSet(current);
+    ? buildMinimalAutoGsdToolSet(current, unitType, registeredToolNames)
+    : buildMinimalGsdWorkflowToolSet(current, registeredToolNames);
   const toolsChanged = !(scoped.length === current.length && scoped.every((name, index) => name === current[index]));
-  const skillManifest = resolveSkillManifest(unitType);
-  const canScopeSkills = skillManifest !== null && pi.getVisibleSkills && pi.setVisibleSkills;
+  const canScopeSkills = unitHasSkillManifest(unitType) && pi.getVisibleSkills && pi.setVisibleSkills;
   if (!toolsChanged && !canScopeSkills) {
     return null;
   }
@@ -317,8 +424,8 @@ export function scopeGsdWorkflowToolsForDispatch(
     pi.setActiveTools(scoped);
   }
   const visibleSkills = canScopeSkills ? pi.getVisibleSkills!() : undefined;
-  if (canScopeSkills) {
-    pi.setVisibleSkills!(skillManifest);
+  if (canScopeSkills && pi.setVisibleSkills) {
+    applyUnitSkillVisibility({ setVisibleSkills: pi.setVisibleSkills }, unitType);
   }
   return {
     tools: toolsChanged ? current : null,
@@ -386,10 +493,10 @@ async function applyCompactionThresholdOverride(ctx: ExtensionContext): Promise<
     const raw = prefs?.preferences.context_management?.compaction_threshold_percent;
     const value =
       typeof raw === "number" && Number.isFinite(raw) && raw >= 0.5 && raw <= 0.95 ? raw : 0.6;
-    ctx.setCompactionThresholdOverride(value);
+    ctx.setCompactionThresholdOverride?.(value);
   } catch {
     // Non-fatal: use conservative default when preferences cannot be loaded.
-    ctx.setCompactionThresholdOverride(0.6);
+    ctx.setCompactionThresholdOverride?.(0.6);
   }
 }
 
@@ -411,6 +518,17 @@ function activateDeferredApprovalGate(basePath: string): void {
   if (deferredApprovalGate?.basePath !== basePath) return;
   setPendingGate(deferredApprovalGate.gateId, basePath);
   deferredApprovalGate = null;
+}
+
+function extractGateQuestionId(input: unknown): string | undefined {
+  const questions: Array<{ id?: unknown }> = (input as { questions?: unknown })?.questions as Array<{ id?: unknown }> ?? [];
+  const match = questions.find((question) => typeof question?.id === "string" && isGateQuestionId(question.id));
+  return typeof match?.id === "string" ? match.id : undefined;
+}
+
+function isApprovalGateBlocking(basePath: string): boolean {
+  return Boolean(getPendingGate(basePath))
+    || (deferredApprovalGate?.basePath === basePath);
 }
 
 function isContextDraftSummarySave(toolName: string, input: unknown): boolean {
@@ -447,36 +565,19 @@ function initSessionNotifications(ctx: ExtensionContext): void {
   initNotificationWidget(ctx);
 }
 
-async function writeContextModeCompactionSnapshot(basePath: string): Promise<void> {
-  try {
-    const { loadEffectiveGSDPreferences } = await import("../preferences.js");
-    const { isContextModeEnabled } = await import("../preferences-types.js");
-    const prefs = loadEffectiveGSDPreferences(basePath);
-    if (!isContextModeEnabled(prefs?.preferences)) return;
+async function prepareWorkflowMcpForHookContext(
+  ctx: ExtensionContext,
+  basePath: string,
+): Promise<void> {
+  // Skip MCP auto-prep when running inside an auto-worktree. The worktree
+  // already has .mcp.json from createAutoWorktree, and re-running the writer
+  // post-chdir rewrites the file mid-run (non-idempotent due to cwd-relative
+  // CLI path resolution), dirtying the tree and breaking the milestone merge.
+  const { isInAutoWorktree } = await import("../auto-worktree.js");
+  if (isInAutoWorktree(basePath)) return;
 
-    const { writeCompactionSnapshot } = await import("../compaction-snapshot.js");
-    const { ensureDbOpen } = await import("./dynamic-tools.js");
-    await ensureDbOpen(basePath);
-
-    let activeContext: string | null = null;
-    try {
-      const state = await deriveGsdState(basePath);
-      if (state.activeMilestone && state.activeSlice && state.activeTask) {
-        activeContext =
-          `Active: ${state.activeMilestone.id} / ${state.activeSlice.id} / ${state.activeTask.id}` +
-          (state.activeTask.title ? ` - ${state.activeTask.title}` : "");
-      }
-    } catch {
-      /* non-fatal */
-    }
-
-    writeCompactionSnapshot(basePath, { activeContext });
-  } catch (err) {
-    safetyLogWarning(
-      "context-mode",
-      `failed to write compaction snapshot: ${err instanceof Error ? err.message : String(err)}`,
-    );
-  }
+  const { prepareWorkflowMcpForProject } = await import("../workflow-mcp-auto-prep.js");
+  prepareWorkflowMcpForProject(ctx, basePath);
 }
 
 export function registerHooks(
@@ -504,12 +605,7 @@ export function registerHooks(
     await syncServiceTierStatus(ctx);
     await applyDisabledModelProviderPolicy(ctx);
     await applyCompactionThresholdOverride(ctx);
-    // Skip MCP auto-prep when running inside an auto-worktree (see session_switch below).
-    const { isInAutoWorktree } = await import("../auto-worktree.js");
-    if (!isInAutoWorktree(basePath)) {
-      const { prepareWorkflowMcpForProject } = await import("../workflow-mcp-auto-prep.js");
-      prepareWorkflowMcpForProject(ctx, basePath);
-    }
+    await prepareWorkflowMcpForHookContext(ctx, basePath);
 
     // Apply show_token_cost preference (#1515)
     try {
@@ -535,15 +631,7 @@ export function registerHooks(
     await syncServiceTierStatus(ctx);
     await applyDisabledModelProviderPolicy(ctx);
     await applyCompactionThresholdOverride(ctx);
-    // Skip MCP auto-prep when running inside an auto-worktree. The worktree
-    // already has .mcp.json from createAutoWorktree, and re-running the writer
-    // post-chdir rewrites the file mid-run (non-idempotent due to cwd-relative
-    // CLI path resolution), dirtying the tree and breaking the milestone merge.
-    const { isInAutoWorktree } = await import("../auto-worktree.js");
-    if (!isInAutoWorktree(basePath)) {
-      const { prepareWorkflowMcpForProject } = await import("../workflow-mcp-auto-prep.js");
-      prepareWorkflowMcpForProject(ctx, basePath);
-    }
+    await prepareWorkflowMcpForHookContext(ctx, basePath);
     await loadToolApiKeysForSession();
     if (!isAutoActive()) {
       ctx.ui.setWidget("gsd-progress", undefined);
@@ -556,6 +644,7 @@ export function registerHooks(
   });
 
   pi.on("before_agent_start", async (event, ctx: ExtensionContext) => {
+    resetPendingGatePauseGuard();
     applyMinimalGsdToolSurface(pi);
 
     // Wait for ecosystem loader to finish (no-op after first turn).
@@ -579,9 +668,26 @@ export function registerHooks(
     }
     clearDeferredApprovalGate(beforeAgentBasePath);
 
+    // session_start can fire before the active provider has settled. By
+    // before_agent_start, Claude Code CLI sessions should get the same
+    // project MCP config that /gsd mcp init would write.
+    await prepareWorkflowMcpForHookContext(ctx, beforeAgentBasePath);
+
+    let systemPrompt = event.systemPrompt;
+    const { appendDiscoveredSkillsFallback, hasSkillSnapshot, refreshCatalogForNewSkills } = await import("../skill-discovery.js");
+    if (hasSkillSnapshot()) {
+      const loadedSkills = await refreshCatalogForNewSkills({
+        reload: () => (ctx as ExtensionContext & { reload: () => Promise<void> }).reload(),
+        notify: (message, level) => ctx.ui.notify(message, level),
+      });
+      if (loadedSkills.length > 0) {
+        systemPrompt = appendDiscoveredSkillsFallback(ctx.getSystemPrompt(), loadedSkills);
+      }
+    }
+
     // GSD's own context injection (existing behavior — unchanged).
     const { buildBeforeAgentStartResult } = await import("./system-context.js");
-    const gsdResult = await buildBeforeAgentStartResult(event, ctx);
+    const gsdResult = await buildBeforeAgentStartResult({ ...event, systemPrompt }, ctx);
 
     // Refresh the snapshot used by ecosystem getPhase()/getActiveUnit().
     // deriveState has its own ~100ms cache so this is cheap on repeat calls.
@@ -594,7 +700,7 @@ export function registerHooks(
 
     // Chain ecosystem handlers using pi's runner.ts chaining protocol:
     // each handler sees the systemPrompt mutated by prior handlers.
-    let currentSystemPrompt = gsdResult?.systemPrompt ?? event.systemPrompt;
+    let currentSystemPrompt = gsdResult?.systemPrompt ?? systemPrompt;
     // `any` because pi's BeforeAgentStartEventResult.message uses an internal
     // CustomMessage type that's not re-exported (see ecosystem/gsd-extension-api.ts).
     let lastMessage: any = gsdResult?.message;
@@ -626,12 +732,20 @@ export function registerHooks(
   pi.on("agent_end", async (event, ctx: ExtensionContext) => {
     approvalQuestionAbortInFlight = false;
     resetToolCallLoopGuard();
+    resetPendingGatePauseGuard();
     await resetAskUserQuestionsTurnCache();
     const { handleAgentEnd } = await import("./agent-end-recovery.js");
+    const agentEndBasePath = contextBasePath(ctx);
     try {
       await handleAgentEnd(pi, event, ctx);
     } finally {
-      activateDeferredApprovalGate(contextBasePath(ctx));
+      activateDeferredApprovalGate(agentEndBasePath);
+      await maybePauseAutoForApprovalGate(
+        ctx,
+        pi,
+        isApprovalGateBlocking(agentEndBasePath),
+        "Depth confirmation is waiting for your answer — pausing auto-mode.",
+      );
     }
   });
 
@@ -656,6 +770,7 @@ export function registerHooks(
     const basePath = contextBasePath(ctx);
     // Context Mode is default-on. Write the resumable snapshot before any
     // active-auto cancel return so auto sessions still leave re-entry context.
+    const { writeContextModeCompactionSnapshot } = await import("../context-mode-snapshot.js");
     await writeContextModeCompactionSnapshot(basePath);
 
     const prep = event?.preparation;
@@ -667,11 +782,19 @@ export function registerHooks(
       return { cancel: true };
     }
 
-    // Only cancel compaction while auto-mode is actively running.
-    // Paused auto-mode should allow compaction — the user may be doing
-    // interactive work (#3165).
+    // Only cancel compaction while auto-mode is actively running and context
+    // still has headroom. At ~90%+ the session is at risk of overflow/truncation;
+    // allow compaction (with CONTINUE checkpoint below) instead of growing unbounded.
     if (isAutoActive()) {
-      return { cancel: true };
+      const usage = ctx.getContextUsage?.();
+      const contextPercent = usage?.percent;
+      if (contextPercent == null || contextPercent < 90) {
+        return { cancel: true };
+      }
+      ctx.ui.notify(
+        `Context at ${contextPercent.toFixed(1)}% — compacting during auto-mode to recover headroom.`,
+        "warning",
+      );
     }
     const { ensureDbOpen } = await import("./dynamic-tools.js");
     await ensureDbOpen(basePath);
@@ -749,7 +872,15 @@ export function registerHooks(
     if (!shouldPauseForUserApprovalQuestion(unitType, [event.message])) return;
 
     const gateId = approvalGateIdForUnit(unitType, unitId);
-    if (gateId) deferApprovalGate(gateId, contextBasePath(ctx));
+    if (gateId) {
+      // Skip the gate if this milestone is already depth-verified — the approval
+      // pattern matched again on post-verification text (a false-positive re-trigger).
+      // Without this guard, the second firing blocks gsd_plan_milestone in the same
+      // turn and leaves CONTEXT.md on disk with no DB row (#discuss-milestone-no-db).
+      const gateMilestoneId = extractDepthVerificationMilestoneId(gateId);
+      if (gateMilestoneId && isMilestoneDepthVerified(gateMilestoneId, contextBasePath(ctx))) return;
+      deferApprovalGate(gateId, contextBasePath(ctx));
+    }
 
     approvalQuestionAbortInFlight = true;
     ctx.ui.notify(
@@ -795,16 +926,26 @@ export function registerHooks(
       event.input,
       discussionBasePath,
     );
-    if (deferredGateGuard.block) return deferredGateGuard;
+    if (deferredGateGuard.block) {
+      if (ctx) {
+        await maybePauseAutoForApprovalGate(
+          ctx,
+          pi,
+          isApprovalGateBlocking(discussionBasePath),
+          "Depth confirmation is waiting for your answer — pausing auto-mode.",
+        );
+      }
+      return deferredGateGuard;
+    }
 
-    // ── Discussion gate enforcement: track pending gate questions ─────────
-    // Only gate-shaped ask_user_questions calls should block execution.
-    // The gate stays pending until the user selects the approval option.
+    // ── Discussion gate enforcement: defer gate arming until execution ─────
+    // Same-turn CONTEXT-DRAFT persistence can finish after the question is shown.
+    // The durable pending gate activates at tool_execution_start (or agent_end for
+    // streamed text approval questions).
     if (toolName === "ask_user_questions") {
-      const questions: any[] = (event.input as any)?.questions ?? [];
-      const questionId = questions.find((question) => typeof question?.id === "string" && isGateQuestionId(question.id))?.id;
+      const questionId = extractGateQuestionId(event.input);
       if (typeof questionId === "string") {
-        setPendingGate(questionId, discussionBasePath);
+        deferApprovalGate(questionId, discussionBasePath);
       }
     }
 
@@ -820,7 +961,17 @@ export function registerHooks(
           isQueuePhaseActive(discussionBasePath),
           discussionBasePath,
         );
-        if (bashGuard.block) return bashGuard;
+        if (bashGuard.block) {
+          if (ctx) {
+            await maybePauseAutoForApprovalGate(
+              ctx,
+              pi,
+              true,
+              "Depth confirmation is waiting for your answer — pausing auto-mode.",
+            );
+          }
+          return bashGuard;
+        }
       } else {
         const gateGuard = shouldBlockPendingGate(
           toolName,
@@ -828,7 +979,17 @@ export function registerHooks(
           isQueuePhaseActive(discussionBasePath),
           discussionBasePath,
         );
-        if (gateGuard.block) return gateGuard;
+        if (gateGuard.block) {
+          if (ctx) {
+            await maybePauseAutoForApprovalGate(
+              ctx,
+              pi,
+              true,
+              "Depth confirmation is waiting for your answer — pausing auto-mode.",
+            );
+          }
+          return gateGuard;
+        }
       }
     }
 
@@ -1012,12 +1173,25 @@ export function registerHooks(
         // the gate when the user replies with an approval keyword), but the
         // structured re-ask is more deterministic and gives the user a clear UI.
         resetToolCallLoopGuard();
+        const interrupted = details?.interrupted === true;
+        if (ctx) {
+          await maybePauseAutoForApprovalGate(
+            ctx,
+            pi,
+            true,
+            interrupted
+              ? "Depth confirmation was interrupted — pausing auto-mode until you respond."
+              : "Depth confirmation is waiting for your answer — pausing auto-mode.",
+          );
+        }
         return {
           content: [{
             type: "text" as const,
             text: [
-              `HARD BLOCK: approval gate "${currentPendingGate}" is still pending.`,
-              "No user response was received for the confirmation question.",
+              `Waiting for depth confirmation on gate "${currentPendingGate}".`,
+              interrupted
+                ? "The confirmation question was interrupted before a response was recorded."
+                : "No user response was received for the confirmation question.",
               "Do not infer approval from earlier or prior messages.",
               "Do not proceed, write files, save artifacts, or call other tools.",
               `Re-call ask_user_questions with the same gate question id ("${currentPendingGate}") and wait for the user's response.`,
@@ -1033,6 +1207,7 @@ export function registerHooks(
             const milestoneIdFromGate = extractDepthVerificationMilestoneId(currentPendingGate);
             if (milestoneIdFromGate) markDepthVerified(milestoneIdFromGate, basePath);
             clearPendingGate(basePath);
+            clearDeferredApprovalGate(basePath);
           }
         }
       }
@@ -1051,6 +1226,7 @@ export function registerHooks(
           markApprovalGateVerified(question.id, basePath);
           markDepthVerified(inferredMilestoneId, basePath);
           clearPendingGate(basePath);
+          clearDeferredApprovalGate(basePath);
         }
         break;
       }
@@ -1088,7 +1264,16 @@ export function registerHooks(
     await saveFile(discussionPath, existing + lines.join("\n"));
   });
 
-  pi.on("tool_execution_start", async (event) => {
+  pi.on("tool_execution_start", async (event, ctx) => {
+    const basePath = contextBasePath(ctx);
+    const toolName = canonicalToolName(event.toolName);
+    if (toolName === "ask_user_questions") {
+      const questionId = extractGateQuestionId(event.args);
+      if (typeof questionId === "string") {
+        setPendingGate(questionId, basePath);
+        clearDeferredApprovalGate(basePath);
+      }
+    }
     if (!isAutoActive()) return;
     markToolStart(event.toolCallId, event.toolName);
   });
@@ -1199,20 +1384,55 @@ export function registerHooks(
   // Extensions can override tool set after model selection by returning { toolNames: [...] }
   // Return undefined to let the built-in provider compatibility filtering proceed.
   pi.on("adjust_tool_set", async (event) => {
-    if (isFullGsdToolSurfaceRequested()) return undefined;
     const removed = new Set(event.filteredTools);
-    const providerCompatible = event.activeToolNames.filter((name) => !removed.has(name));
-    const requestScoped = buildRequestScopedGsdToolSet(providerCompatible, event.requestCustomMessages);
+    const compatible = event.activeToolNames.filter((name) => !removed.has(name));
+    // Always drop backwards-compatibility workflow aliases from the advertised
+    // surface; they remain registered/callable but never cost schema tokens.
+    // Drop the heavy browser surface too unless explicitly opted in — it stays
+    // registered, so auto run-uat (which scopes browser tools in from the full
+    // registry) still works. Both filters are skipped under full-tools mode.
+    const fullToolsRequested = isFullGsdToolSurfaceRequested();
+    const dropAliases = !fullToolsRequested;
+    const dropBrowser = !fullToolsRequested && !isBrowserToolSurfaceRequested();
+    const providerCompatible = compatible.filter(
+      (name) => !(dropAliases && isWorkflowAliasTool(name)) && !(dropBrowser && isBrowserTool(name)),
+    );
+    const surfaceReduced = providerCompatible.length !== compatible.length;
+    if (fullToolsRequested) {
+      return surfaceReduced ? { toolNames: providerCompatible } : undefined;
+    }
+    const registeredToolNames = resolveRegisteredToolNames(pi, event.activeToolNames);
+    const guidedUnit = getGuidedUnitContext();
+    const requestScoped = buildRequestScopedGsdToolSet(
+      providerCompatible,
+      event.requestCustomMessages,
+      registeredToolNames,
+      guidedUnit?.unitType,
+    );
     if (requestScoped) {
       return { toolNames: requestScoped };
     }
     const dash = getAutoRuntimeSnapshot();
     if (dash.active && dash.currentUnit) {
-      return { toolNames: buildMinimalAutoGsdToolSet(providerCompatible, dash.currentUnit.type) };
+      return {
+        toolNames: buildMinimalAutoGsdToolSet(
+          providerCompatible,
+          dash.currentUnit.type,
+          resolveRegisteredToolNames(pi, event.activeToolNames),
+        ),
+      };
     }
     if (isGeneralGsdToolScopingRequested()) {
       return { toolNames: buildMinimalGsdToolSet(providerCompatible) };
     }
-    return undefined;
+    // Plain interactive chat (no GSD workflow command driving this request)
+    // never needs the full ~50-tool workflow surface — scope it to the minimal
+    // GSD set by default (all non-GSD tools are preserved). Requests carrying a
+    // gsd-* customType keep their existing surface, so no command is stranded.
+    // Set PI_GSD_FULL_TOOLS=1 (handled above) to restore the full surface.
+    if (!requestHasGsdCustomType(event.requestCustomMessages)) {
+      return { toolNames: buildMinimalGsdToolSet(providerCompatible) };
+    }
+    return surfaceReduced ? { toolNames: providerCompatible } : undefined;
   });
 }

@@ -326,10 +326,62 @@ test("cleanupAfterLoopExit preserves step-mode surface and worktree session afte
       false,
       "step-mode cleanup must not replace the progress surface with idle health",
     );
-    assert.deepEqual(newSessionWorkspaces, [], "step-mode cleanup must not re-root the visible command session");
+    assert.deepEqual(newSessionWorkspaces, [], "step-mode cleanup must not re-root when context is below threshold");
     assert.equal(restoreCalls, 0, "step-mode cleanup must not restore out of the active worktree");
     assert.equal(autoSession.active, false);
     assert.equal(autoSession.preserveStepSurfaceAfterLoopExit, false);
+    assert.equal(autoSession.basePath, worktree);
+    assert.equal(realpathSync(process.cwd()), realpathSync(worktree));
+  } finally {
+    autoSession.reset();
+    process.chdir(previousCwd);
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("cleanupAfterLoopExit re-roots step-mode session when context exceeds compaction threshold", async (t) => {
+  const base = mkdtempSync(join(tmpdir(), "gsd-step-reroot-"));
+  const worktree = join(base, ".gsd", "worktrees", "M001");
+  const previousCwd = process.cwd();
+  const newSessionWorkspaces: string[] = [];
+  const notifyMessages: string[] = [];
+
+  t.mock.method(WorktreeLifecycle.prototype, "restoreToProjectRoot", function () {});
+
+  mkdirSync(worktree, { recursive: true });
+  process.chdir(worktree);
+  autoSession.reset();
+  autoSession.active = true;
+  autoSession.paused = false;
+  autoSession.stepMode = true;
+  autoSession.preserveStepSurfaceAfterLoopExit = true;
+  autoSession.basePath = worktree;
+  autoSession.originalBasePath = base;
+  autoSession.cmdCtx = {
+    getContextUsage: () => ({ percent: 72, tokens: 720_000, contextWindow: 1_000_000 }),
+    newSession: async ({ workspaceRoot }: { workspaceRoot: string }) => {
+      newSessionWorkspaces.push(workspaceRoot);
+      return { cancelled: false };
+    },
+  } as any;
+
+  try {
+    await cleanupAfterLoopExit({
+      hasUI: true,
+      ui: {
+        setStatus: () => {},
+        setWidget: () => {},
+        setHeader: () => {},
+        notify: (_msg: string) => notifyMessages.push(_msg),
+      },
+    } as any);
+
+    assert.deepEqual(newSessionWorkspaces, [worktree], "hot step-mode cleanup should re-root in the active worktree");
+    assert.equal(
+      notifyMessages.some((msg) => msg.includes("Fresh session ready for /gsd next")),
+      true,
+      "step-mode reroot should notify the user",
+    );
     assert.equal(autoSession.basePath, worktree);
     assert.equal(realpathSync(process.cwd()), realpathSync(worktree));
   } finally {
@@ -434,7 +486,7 @@ test("rerootCommandSession refreshes command workspace to project root", async (
   assert.deepEqual(calls, ["/project/root"]);
 });
 
-test("stopAuto foreground completion closeout reroots session and installs the durable roll-up surface", async (t) => {
+test("stopAuto foreground completion closeout reroots session and preserves the transcript surface", async (t) => {
   const base = mkdtempSync(join(tmpdir(), "gsd-completion-stop-"));
   const previousCwd = process.cwd();
   const widgetCalls: Array<[string, unknown]> = [];
@@ -552,19 +604,11 @@ test("stopAuto foreground completion closeout reroots session and installs the d
     assert.deepEqual(newSessionWorkspaces, [base], "completion stop must reroot command session to original project root");
     assert.equal(restoreCalls, 1, "completion stop must restore project root through lifecycle");
     assert.equal(realpathSync(process.cwd()), realpathSync(base), "completion stop must chdir back to project root");
-    const lastProgressWidget = widgetCalls.filter(([key]) => key === "gsd-progress").at(-1);
     assert.equal(
-      typeof lastProgressWidget?.[1],
-      "function",
-      "foreground completion stop must leave the durable roll-up widget visible",
+      widgetCalls.some(([key, value]) => key === "gsd-progress" && typeof value === "function"),
+      false,
+      "foreground completion stop must not install a replacement roll-up widget over the transcript",
     );
-    const rollup = (lastProgressWidget?.[1] as any)(
-      { requestRender() {} },
-      { fg: (_color: string, text: string) => text, bold: (text: string) => text },
-    ).render(140).join("\n");
-    assert.match(rollup, /Milestone M003 roll-up/);
-    assert.match(rollup, /Budget tracking/);
-    assert.match(rollup, /Users can see what shipped without opening a fresh session/);
     assert.ok(
       notifications.every(message => !message.includes("/gsd auto to resume")),
       "completion stop notification must not tell users to resume a finished auto run",
@@ -687,7 +731,66 @@ test("stopAuto completion closeout emits a headless terminal notification withou
   }
 });
 
-test("stopAuto foreground all-complete closeout leaves a durable roll-up as the final surface", async () => {
+test("stopAuto closeout-transcript preservation suppresses generic stop widgets", async () => {
+  const base = mkdtempSync(join(tmpdir(), "gsd-closeout-transcript-stop-"));
+  const previousCwd = process.cwd();
+  const widgetCalls: Array<[string, unknown]> = [];
+  const notifications: string[] = [];
+
+  autoSession.reset();
+  autoSession.active = true;
+  autoSession.paused = false;
+  autoSession.basePath = base;
+  autoSession.originalBasePath = base;
+
+  try {
+    await stopAuto(
+      {
+        hasUI: true,
+        ui: {
+          setStatus: () => {},
+          setWidget: (key: string, value: unknown) => {
+            widgetCalls.push([key, value]);
+          },
+          setHeader: () => {},
+          notify: (message: string) => {
+            notifications.push(message);
+          },
+        },
+        modelRegistry: { find: () => null },
+      } as any,
+      { events: { emit: () => {} } } as any,
+      "Pre-merge dirty working tree overlaps milestone M003",
+      {
+        preserveCloseoutTranscript: true,
+        preserveCompletedMilestoneBranch: true,
+      },
+    );
+
+    assert.equal(
+      widgetCalls.some(([key]) => key === "gsd-outcome"),
+      false,
+      "closeout-preserving stop must not install a generic auto-stopped outcome",
+    );
+    assert.equal(
+      widgetCalls.some(([key, value]) => key === "gsd-progress" && value === undefined),
+      false,
+      "closeout-preserving stop must not clear the transcript/progress surface",
+    );
+    assert.equal(
+      notifications.some(message => message.includes("Auto-mode stopped")),
+      false,
+      "closeout-preserving stop must not append a duplicate terminal stop notification",
+    );
+  } finally {
+    try { closeDatabase(); } catch { /* noop */ }
+    autoSession.reset();
+    process.chdir(previousCwd);
+    rmSync(base, { recursive: true, force: true });
+  }
+});
+
+test("stopAuto foreground all-complete closeout preserves the transcript surface", async () => {
   const base = mkdtempSync(join(tmpdir(), "gsd-all-complete-closeout-"));
   const previousCwd = process.cwd();
   const widgetCalls: Array<[string, unknown]> = [];
@@ -737,17 +840,9 @@ test("stopAuto foreground all-complete closeout leaves a durable roll-up as the 
 
     assert.equal(
       widgetCalls.some(([key, value]) => key === "gsd-progress" && typeof value === "function"),
-      true,
-      "foreground all-complete closeout must install a durable roll-up widget",
+      false,
+      "foreground all-complete closeout must not replace the visible transcript with a roll-up widget",
     );
-    const finalProgress = widgetCalls.filter(([key]) => key === "gsd-progress").at(-1);
-    assert.equal(typeof finalProgress?.[1], "function", "foreground all-complete closeout keeps the roll-up visible");
-    const rollup = (finalProgress?.[1] as any)(
-      { requestRender() {} },
-      { fg: (_color: string, text: string) => text, bold: (text: string) => text },
-    ).render(140).join("\n");
-    assert.match(rollup, /All milestones complete/);
-    assert.match(rollup, /Review the roll-up/);
     const finalOutcome = widgetCalls.filter(([key]) => key === "gsd-outcome").at(-1);
     assert.equal(finalOutcome?.[1], undefined, "foreground all-complete closeout must not add an outcome replacement");
   } finally {

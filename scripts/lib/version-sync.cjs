@@ -5,8 +5,11 @@ const path = require("node:path");
 
 const RELEASE_WORKSPACE_PACKAGE_DIRS = [
   "extensions/google-search",
+  "packages/cloud-mcp-gateway",
   "packages/contracts",
   "packages/daemon",
+  "packages/gsd-agent-core",
+  "packages/gsd-agent-modes",
   "packages/mcp-server",
   "packages/native",
   "packages/pi-agent-core",
@@ -25,6 +28,9 @@ const PLATFORM_PACKAGE_DIRS = [
 ];
 
 const INTERNAL_PACKAGE_NAMES = new Set([
+  "@gsd/agent-core",
+  "@gsd/agent-modes",
+  "@opengsd/cloud-mcp-gateway",
   "@opengsd/contracts",
   "@opengsd/daemon",
   "@opengsd/mcp-server",
@@ -37,6 +43,15 @@ const INTERNAL_PACKAGE_NAMES = new Set([
 ]);
 
 const NATIVE_CRATE_NAMES = new Set(["gsd-ast", "gsd-engine", "gsd-grep"]);
+
+/** Dev publishes reuse stable @opengsd/engine-* packages already on npm. */
+function resolveEngineOptionalDependencyVersion(rootVersion) {
+  const devMatch = rootVersion.match(/^(\d+\.\d+\.\d+)-dev\.[0-9a-f]+$/i);
+  if (devMatch) {
+    return devMatch[1];
+  }
+  return rootVersion;
+}
 
 function readJson(filePath) {
   return JSON.parse(fs.readFileSync(filePath, "utf8"));
@@ -62,8 +77,8 @@ function setPackageVersion(root, packageDir, version) {
   for (const field of ["dependencies", "devDependencies", "peerDependencies"]) {
     if (!pkg[field]) continue;
     for (const dep of Object.keys(pkg[field])) {
-      if (INTERNAL_PACKAGE_NAMES.has(dep) && pkg[field][dep] !== "*" && pkg[field][dep] !== `^${version}`) {
-        pkg[field][dep] = `^${version}`;
+      if (INTERNAL_PACKAGE_NAMES.has(dep) && pkg[field][dep] !== "*" && pkg[field][dep] !== "workspace:*") {
+        pkg[field][dep] = "workspace:*";
         changed = true;
       }
     }
@@ -157,32 +172,23 @@ function verifyPackage(root, packageDir, expectedVersion, issues) {
   for (const field of ["dependencies", "devDependencies", "peerDependencies"]) {
     if (!pkg[field]) continue;
     for (const [dep, range] of Object.entries(pkg[field])) {
-      if (INTERNAL_PACKAGE_NAMES.has(dep) && range !== "*" && range !== `^${expectedVersion}`) {
-        issues.push(`${packageDir}/package.json ${field}.${dep} is ${range}, expected ^${expectedVersion}`);
+      if (INTERNAL_PACKAGE_NAMES.has(dep) && range !== "*" && range !== "workspace:*") {
+        issues.push(`${packageDir}/package.json ${field}.${dep} is ${range}, expected workspace:*`);
       }
     }
   }
 }
 
 function verifyLockfile(root, expectedVersion, issues) {
-  const lockPath = path.join(root, "package-lock.json");
+  const lockPath = path.join(root, "pnpm-lock.yaml");
   if (!fs.existsSync(lockPath)) {
-    issues.push("package-lock.json is missing");
+    issues.push("pnpm-lock.yaml is missing");
     return;
   }
 
-  const lock = readJson(lockPath);
-  if (lock.version !== expectedVersion) {
-    issues.push(`package-lock.json version is ${lock.version}, expected ${expectedVersion}`);
-  }
-  if (lock.packages?.[""]?.version !== expectedVersion) {
-    issues.push(`package-lock.json root package version is ${lock.packages?.[""]?.version}, expected ${expectedVersion}`);
-  }
-  for (const packageDir of RELEASE_WORKSPACE_PACKAGE_DIRS) {
-    const version = lock.packages?.[packageDir]?.version;
-    if (version !== undefined && version !== expectedVersion) {
-      issues.push(`package-lock.json ${packageDir} version is ${version}, expected ${expectedVersion}`);
-    }
+  const lock = fs.readFileSync(lockPath, "utf8");
+  if (!lock.includes("lockfileVersion:")) {
+    issues.push("pnpm-lock.yaml is invalid or empty");
   }
 }
 
@@ -200,12 +206,13 @@ function verifyVersionSync(root) {
   verifyLockfile(root, expectedVersion, issues);
 
   const rootPkg = readJson(path.join(root, "package.json"));
+  const expectedOptionalDepVersion = resolveEngineOptionalDependencyVersion(expectedVersion);
   for (const platformDir of PLATFORM_PACKAGE_DIRS) {
     const platform = platformDir.replace("native/npm/", "");
     const depName = `@opengsd/engine-${platform}`;
     const pinned = rootPkg.optionalDependencies?.[depName];
-    if (pinned !== undefined && pinned !== expectedVersion) {
-      issues.push(`package.json optionalDependencies.${depName} is ${pinned}, expected ${expectedVersion}`);
+    if (pinned !== undefined && pinned !== expectedOptionalDepVersion) {
+      issues.push(`package.json optionalDependencies.${depName} is ${pinned}, expected ${expectedOptionalDepVersion}`);
     }
   }
 
@@ -223,8 +230,10 @@ function verifyVersionSync(root) {
 }
 
 module.exports = {
+  INTERNAL_PACKAGE_NAMES,
   PLATFORM_PACKAGE_DIRS,
   RELEASE_WORKSPACE_PACKAGE_DIRS,
+  resolveEngineOptionalDependencyVersion,
   syncVersionSurfaces,
   verifyVersionSync,
 };

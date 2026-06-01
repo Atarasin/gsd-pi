@@ -31,7 +31,7 @@ version: 1
 # Model selection
 models:
   research: claude-sonnet-4-6
-  planning: claude-opus-4-7
+  planning: claude-opus-4-8
   execution: claude-sonnet-4-6
   completion: claude-sonnet-4-6
 
@@ -68,6 +68,7 @@ verification_commands:
 notifications:
   on_milestone: true
   on_attention: true
+  local_bell: false
 ---
 ```
 
@@ -81,7 +82,7 @@ Per-phase model selection. See [Choosing a Model](../getting-started/choosing-a-
 models:
   research: claude-sonnet-4-6
   planning:
-    model: claude-opus-4-7
+    model: claude-opus-4-8
     fallbacks:
       - openrouter/z-ai/glm-5
   execution: claude-sonnet-4-6
@@ -269,6 +270,7 @@ See [Notifications](notifications.md).
 ```yaml
 notifications:
   enabled: true
+  local_bell: false
   on_complete: true
   on_error: true
   on_milestone: true

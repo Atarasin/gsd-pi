@@ -44,6 +44,7 @@
 import type { ExtensionCommandContext } from "@gsd/pi-coding-agent";
 import { type Theme } from "@gsd/pi-coding-agent";
 import { Key, matchesKey, type TUI } from "@gsd/pi-tui";
+import { renderSharedDialogFrame } from "./dialog-frame.js";
 import { makeUI } from "./ui.js";
 
 // ─── Public API ───────────────────────────────────────────────────────────────
@@ -120,7 +121,8 @@ export async function showNextAction(
 
 	// Headless/non-interactive guard: avoid emitting interactive select requests
 	// in contexts where no human can answer (no UI, RPC/headless shims).
-	if (!isInteractiveUIContext(ctx)) {
+	if (!isInteractiveCommandContext(ctx)) {
+		notifyCommandMenuUnavailable(ctx, opts.title, opts.notYetMessage);
 		return "not_yet";
 	}
 
@@ -141,14 +143,14 @@ export async function showNextAction(
 
 		function render(width: number): string[] {
 			if (cachedLines) return cachedLines;
-			const ui = makeUI(theme, width);
+			const contentWidth = Math.max(1, width - 4);
+			const ui = makeUI(theme, contentWidth);
 			const lines: string[] = [];
 			const push = (...rows: string[][]) => { for (const r of rows) lines.push(...r); };
 
 			// ── Header — uses success colour to signal completion ────────────
 			// Note: next-action intentionally uses "success" for its bar/title
 			// to distinguish it from regular accent-coloured screens.
-			push(ui.bar());
 			push(ui.blank());
 			push(ui.header(`  ✓  ${opts.title}`));
 
@@ -191,11 +193,10 @@ export async function showNextAction(
 
 			// ── Footer ────────────────────────────────────────────────────────
 			const numHint = allActions.map((_, i) => `${i + 1}`).join("/");
-			push(ui.hints([`↑/↓ to choose`, `${numHint} to quick-select`, `enter to confirm`]));
-			push(ui.bar());
+			const footer = ui.hints([`↑/↓ to choose`, `${numHint} to quick-select`, `enter to confirm`])[0] ?? "";
 
-			cachedLines = lines;
-			return lines;
+			cachedLines = renderSharedDialogFrame(theme, "GSD Next Action", lines, width, { footer });
+			return cachedLines;
 		}
 
 		return { render, invalidate: () => { cachedLines = undefined; }, handleInput };
@@ -209,12 +210,32 @@ export async function showNextAction(
 			return `${a.label}${tag}: ${a.description}`;
 		});
 		const selected = await ctx.ui.select(opts.title, labels);
-		if (selected === undefined || selected === null) return "not_yet";
+		if (selected === undefined || selected === null) {
+			notifyCommandMenuUnavailable(ctx, opts.title, opts.notYetMessage);
+			return "not_yet";
+		}
 		const idx = labels.indexOf(selected as string);
 		return idx >= 0 ? allActions[idx].id : "not_yet";
 	}
 
 	return result;
+}
+
+/** True when the session can render interactive GSD menus (TUI with UI bound). */
+export function isInteractiveCommandContext(ctx: ExtensionCommandContext): boolean {
+	return isInteractiveUIContext(ctx);
+}
+
+function notifyCommandMenuUnavailable(
+	ctx: ExtensionCommandContext,
+	commandLabel: string,
+	notYetMessage?: string,
+): void {
+	const hint = notYetMessage?.trim() || "Run the command again from the GSD TUI.";
+	ctx.ui.notify(
+		`${commandLabel} menu could not be shown in this session.\n${hint}`,
+		"warning",
+	);
 }
 
 function isInteractiveUIContext(ctx: ExtensionCommandContext): boolean {

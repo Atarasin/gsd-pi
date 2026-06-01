@@ -5,7 +5,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { DISCUSS_TOOLS_ALLOWLIST } from "../constants.ts";
-import { buildMinimalAutoGsdToolSet, buildMinimalGsdToolSet, buildMinimalGsdWorkflowToolSet, buildRequestScopedGsdToolSet, MINIMAL_AUTO_BASE_TOOL_NAMES, MINIMAL_GSD_TOOL_NAMES, restoreGsdWorkflowTools, scopeGsdWorkflowToolsForDispatch } from "../bootstrap/register-hooks.ts";
+import { buildMinimalAutoGsdToolSet, buildMinimalGsdToolSet, buildMinimalGsdWorkflowToolSet, buildRequestScopedGsdToolSet, MINIMAL_AUTO_BASE_TOOL_NAMES, MINIMAL_GSD_TOOL_NAMES, requestHasGsdCustomType, restoreGsdWorkflowTools, scopeGsdWorkflowToolsForDispatch } from "../bootstrap/register-hooks.ts";
+import { applyUnitSkillVisibility } from "../skill-scope.ts";
 
 test("buildMinimalGsdToolSet preserves non-GSD tools and replaces broad GSD surface", () => {
   const result = buildMinimalGsdToolSet([
@@ -45,8 +46,24 @@ test("buildMinimalGsdToolSet deduplicates preserved and minimal tools", () => {
 test("buildMinimalGsdToolSet does not reintroduce provider-filtered GSD tools", () => {
   const result = buildMinimalGsdToolSet(["bash", "read", "memory_query"]);
 
-  assert.deepEqual(result, ["bash", "read", "memory_query"]);
+  assert.deepEqual(result, ["bash", "read", "memory_query", "ToolSearch"]);
   assert.ok(!result.includes("gsd_exec"));
+});
+
+test("buildMinimalGsdToolSet always preserves ToolSearch shim", () => {
+  const result = buildMinimalGsdToolSet(["bash", "read"]);
+  assert.ok(result.includes("ToolSearch"));
+});
+
+test("requestHasGsdCustomType detects GSD-driven requests (drives interactive default scoping)", () => {
+  // Plain interactive chat → no gsd-* customType → scoped to the minimal set.
+  assert.equal(requestHasGsdCustomType(undefined), false);
+  assert.equal(requestHasGsdCustomType([]), false);
+  assert.equal(requestHasGsdCustomType([{ customType: "user" }, {}]), false);
+  // GSD workflow commands carry a gsd-* customType → keep their full surface.
+  assert.equal(requestHasGsdCustomType([{ customType: "gsd-quick-task" }]), true);
+  assert.equal(requestHasGsdCustomType([{}, { customType: "gsd-workflow-template" }]), true);
+  assert.equal(requestHasGsdCustomType([{ customType: "gsd-run" }]), true);
 });
 
 test("buildMinimalAutoGsdToolSet keeps unit-specific completion tools without aliases", () => {
@@ -81,6 +98,24 @@ test("buildMinimalAutoGsdToolSet keeps unit-specific completion tools without al
   assert.ok(!result.includes("gsd_complete_slice"));
 });
 
+test("buildMinimalAutoGsdToolSet re-resolves run-uat browser tools from the registry when dropped from the active set", () => {
+  // B2 drops the browser surface from the advertised interactive set, but the
+  // tools stay registered. run-uat must still get them: resolution reads the
+  // full registry, not just the (browser-stripped) active set.
+  const active = ["ask_user_questions", "bash", "read", "gsd_summary_save"];
+  const registered = [
+    ...active,
+    "browser_navigate",
+    "browser_click",
+    "browser_snapshot_refs",
+    "gsd_exec",
+  ];
+  const result = buildMinimalAutoGsdToolSet(active, "run-uat", registered);
+  assert.ok(result.includes("browser_navigate"), "run-uat needs browser_navigate");
+  assert.ok(result.includes("browser_click"), "run-uat needs browser_click");
+  assert.ok(result.includes("gsd_summary_save"));
+});
+
 test("buildMinimalAutoGsdToolSet keeps only the auto base non-GSD tools", () => {
   const result = buildMinimalAutoGsdToolSet([
     "ask_user_questions",
@@ -88,8 +123,11 @@ test("buildMinimalAutoGsdToolSet keeps only the auto base non-GSD tools", () => 
     "bg_shell",
     "browser_wait_for",
     "edit",
+    "find",
     "glob",
     "grep",
+    "fetch_page",
+    "search-the-web",
     "lsp",
     "ls",
     "mac_find",
@@ -111,7 +149,30 @@ test("buildMinimalAutoGsdToolSet keeps only the auto base non-GSD tools", () => 
   assert.ok(!result.includes("browser_wait_for"));
   assert.ok(!result.includes("lsp"));
   assert.ok(!result.includes("mac_find"));
-  assert.ok(!result.includes("subagent"));
+  assert.ok(result.includes("subagent"));
+});
+
+test("buildMinimalAutoGsdToolSet re-injects registered base tools filtered from the active set", () => {
+  const registered = [
+    "bash",
+    "read",
+    "grep",
+    "find",
+    "fetch_page",
+    "search-the-web",
+    "gsd_task_complete",
+    "memory_query",
+  ];
+  const result = buildMinimalAutoGsdToolSet(
+    ["bash", "read", "gsd_task_complete", "memory_query"],
+    "execute-task",
+    registered,
+  );
+
+  assert.ok(result.includes("grep"));
+  assert.ok(result.includes("find"));
+  assert.ok(result.includes("fetch_page"));
+  assert.ok(result.includes("search-the-web"));
 });
 
 test("buildMinimalAutoGsdToolSet preserves browser tools for run-uat", () => {
@@ -137,6 +198,24 @@ test("buildMinimalAutoGsdToolSet preserves browser tools for run-uat", () => {
   assert.ok(result.includes("browser_screenshot"));
   assert.ok(result.includes("browser_wait_for"));
   assert.ok(result.includes("gsd_summary_save"));
+  assert.ok(!result.includes("gsd_task_complete"));
+});
+
+test("buildMinimalAutoGsdToolSet includes discuss-slice persistence tools", () => {
+  const result = buildMinimalAutoGsdToolSet([
+    "bash",
+    "read",
+    "gsd_summary_save",
+    "gsd_decision_save",
+    "gsd_plan_slice",
+    "gsd_task_complete",
+    "memory_query",
+    "capture_thought",
+  ], "discuss-slice");
+
+  assert.ok(result.includes("gsd_summary_save"));
+  assert.ok(result.includes("gsd_decision_save"));
+  assert.ok(!result.includes("gsd_plan_slice"));
   assert.ok(!result.includes("gsd_task_complete"));
 });
 
@@ -244,8 +323,32 @@ test("buildMinimalGsdWorkflowToolSet keeps workflow GSD tools but drops broad no
   assert.ok(!result.includes("browser_wait_for"));
   assert.ok(!result.includes("lsp"));
   assert.ok(!result.includes("mac_find"));
-  assert.ok(!result.includes("subagent"));
+  assert.ok(result.includes("subagent"));
   assert.ok(!result.includes("gsd_graph"));
+});
+
+test("buildMinimalGsdWorkflowToolSet pulls investigation tools from registered names", () => {
+  const result = buildMinimalGsdWorkflowToolSet(
+    ["bash", "read", "write", "gsd_summary_save"],
+    ["bash", "read", "write", "grep", "find", "ls", "gsd_summary_save"],
+  );
+
+  assert.ok(result.includes("grep"));
+  assert.ok(result.includes("find"));
+  assert.ok(result.includes("ls"));
+});
+
+test("buildRequestScopedGsdToolSet keeps grep for guided discuss-milestone requests", () => {
+  const result = buildRequestScopedGsdToolSet(
+    ["bash", "read", "write", "gsd_summary_save"],
+    [{ customType: "gsd-discuss" }],
+    ["bash", "read", "write", "grep", "find", "ls", "gsd_summary_save", "gsd_requirement_update"],
+    "discuss-milestone",
+  );
+
+  assert.ok(result?.includes("grep"));
+  assert.ok(result?.includes("gsd_requirement_update"));
+  assert.ok(!result?.includes("gsd_task_complete"));
 });
 
 test("buildRequestScopedGsdToolSet scopes queued workflow custom-message requests", () => {
@@ -379,4 +482,22 @@ test("scopeGsdWorkflowToolsForDispatch applies and restores per-unit skill visib
   ]);
   assert.deepEqual(visibleSkills, ["previous-skill"]);
   assert.equal(calls.filter((call) => call.kind === "skills").length, 2);
+});
+
+test("applyUnitSkillVisibility sets manifest or clears for wildcard", () => {
+  const calls: Array<string[] | undefined> = [];
+  applyUnitSkillVisibility({
+    setVisibleSkills: (names) => {
+      calls.push(names);
+    },
+  }, "plan-milestone");
+  assert.ok(Array.isArray(calls[0]));
+  assert.ok(calls[0]!.includes("tdd"));
+
+  applyUnitSkillVisibility({
+    setVisibleSkills: (names) => {
+      calls.push(names);
+    },
+  }, "execute-task");
+  assert.equal(calls[1], undefined);
 });
